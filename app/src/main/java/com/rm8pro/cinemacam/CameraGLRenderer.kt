@@ -84,29 +84,51 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
         }
     """.trimIndent()
 
-    fun initPreview(previewSurface: Surface, width: Int, height: Int, onReady: (SurfaceTexture) -> Unit) {
+    fun initPreview(
+        previewSurface: Surface,
+        width: Int,
+        height: Int,
+        onError: (String) -> Unit,
+        onReady: (SurfaceTexture) -> Unit
+    ) {
         glHandler.post {
-            initEGL()
-            val attribList = intArrayOf(EGL14.EGL_NONE)
-            previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, previewSurface, attribList, 0)
-            EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            try {
+                initEGL()
+                val attribList = intArrayOf(EGL14.EGL_NONE)
+                previewEglSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay, eglConfig, previewSurface, attribList, 0
+                )
+                if (previewEglSurface == EGL14.EGL_NO_SURFACE) {
+                    throw RuntimeException("eglCreateWindowSurface gagal: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                }
+                EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
 
-            setupGLObjects()
+                setupGLObjects()
 
-            cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
-                setDefaultBufferSize(width, height)
-                setOnFrameAvailableListener({ renderFrame() }, glHandler)
+                cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
+                    setDefaultBufferSize(width, height)
+                    setOnFrameAvailableListener({ renderFrame() }, glHandler)
+                }
+                onReady(cameraSurfaceTexture!!)
+            } catch (t: Throwable) {
+                onError("OpenGL Error: ${t.message}")
             }
-            onReady(cameraSurfaceTexture!!)
         }
     }
 
     fun attachRecordingSurface(recordSurface: Surface) {
         val latch = CountDownLatch(1)
         glHandler.post {
-            val attribList = intArrayOf(EGL14.EGL_NONE)
-            recordEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, recordSurface, attribList, 0)
-            latch.countDown()
+            try {
+                val attribList = intArrayOf(EGL14.EGL_NONE)
+                recordEglSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay, eglConfig, recordSurface, attribList, 0
+                )
+            } catch (_: Throwable) {
+                recordEglSurface = EGL14.EGL_NO_SURFACE
+            } finally {
+                latch.countDown()
+            }
         }
         latch.await()
     }
@@ -114,34 +136,41 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     fun detachRecordingSurface() {
         val latch = CountDownLatch(1)
         glHandler.post {
-            if (recordEglSurface != EGL14.EGL_NO_SURFACE) {
-                EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
-                EGL14.eglDestroySurface(eglDisplay, recordEglSurface)
-                recordEglSurface = EGL14.EGL_NO_SURFACE
+            try {
+                if (recordEglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+                    EGL14.eglDestroySurface(eglDisplay, recordEglSurface)
+                    recordEglSurface = EGL14.EGL_NO_SURFACE
+                }
+            } catch (_: Throwable) {
+            } finally {
+                latch.countDown()
             }
-            latch.countDown()
         }
         latch.await()
     }
 
     private fun renderFrame() {
-        val st = cameraSurfaceTexture ?: return
-        if (previewEglSurface == EGL14.EGL_NO_SURFACE) return
+        try {
+            val st = cameraSurfaceTexture ?: return
+            if (previewEglSurface == EGL14.EGL_NO_SURFACE) return
 
-        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
-        st.updateTexImage()
-        st.getTransformMatrix(stMatrix)
+            EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
 
-        val transform = gyroEngine.getTransformParams()
+            val transform = gyroEngine.getTransformParams()
 
-        drawQuad(previewEglSurface, transform)
-        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+            drawQuad(previewEglSurface, transform)
+            EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
-        if (recordEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglMakeCurrent(eglDisplay, recordEglSurface, recordEglSurface, eglContext)
-            drawQuad(recordEglSurface, transform)
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, recordEglSurface, st.timestamp)
-            EGL14.eglSwapBuffers(eglDisplay, recordEglSurface)
+            if (recordEglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(eglDisplay, recordEglSurface, recordEglSurface, eglContext)
+                drawQuad(recordEglSurface, transform)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, recordEglSurface, st.timestamp)
+                EGL14.eglSwapBuffers(eglDisplay, recordEglSurface)
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -173,25 +202,46 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
 
     private fun initEGL() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+            throw RuntimeException("EGL_NO_DISPLAY")
+        }
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+            throw RuntimeException("eglInitialize gagal")
+        }
 
-        val configAttribs = intArrayOf(
+        // Prioritas 1: RGB888 + EGL_RECORDABLE_ANDROID (kompatibel dengan SurfaceView Adreno)
+        val primaryAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            0x3142, 1,
             EGL14.EGL_NONE
         )
+        // Cadangan: Standar OpenGL ES 2.0 tanpa flag recordable
+        val fallbackAttribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_NONE
+        )
+
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
-        eglConfig = configs[0]
+
+        EGL14.eglChooseConfig(eglDisplay, primaryAttribs, 0, configs, 0, 1, numConfigs, 0)
+        if (numConfigs[0] <= 0 || configs[0] == null) {
+            EGL14.eglChooseConfig(eglDisplay, fallbackAttribs, 0, configs, 0, 1, numConfigs, 0)
+        }
+        eglConfig = configs[0] ?: throw RuntimeException("EGLConfig tidak ditemukan di GPU")
 
         val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            throw RuntimeException("eglCreateContext gagal: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
     }
 
     private fun setupGLObjects() {
@@ -228,12 +278,16 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
 
     fun release() {
         glHandler.post {
-            cameraSurfaceTexture?.release()
-            if (previewEglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
-            if (recordEglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, recordEglSurface)
-            if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglTerminate(eglDisplay)
-            glThread.quitSafely()
+            try {
+                cameraSurfaceTexture?.release()
+                if (previewEglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+                if (recordEglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, recordEglSurface)
+                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) EGL14.eglTerminate(eglDisplay)
+            } catch (_: Throwable) {
+            } finally {
+                glThread.quitSafely()
+            }
         }
     }
 }
