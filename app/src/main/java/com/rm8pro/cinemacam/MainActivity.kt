@@ -1,6 +1,10 @@
 package com.rm8pro.cinemacam
 
 import android.Manifest
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.SurfaceHolder
@@ -19,10 +23,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var gyroEngine: GyroStabilizerEngine
     private lateinit var glRenderer: CameraGLRenderer
     private lateinit var cameraController: Camera2ProController
+    private var isPreviewInitialized = false
 
     private val shutterLabels = arrayOf("AUTO", "1/30s", "1/50s", "1/100s", "1/200s", "1/400s", "1/800s", "1/1600s")
     private val shutterValuesNs = longArrayOf(0L, 33_333_333L, 20_000_000L, 10_000_000L, 5_000_000L, 2_500_000L, 1_250_000L, 625_000L)
-
     private val isoValues = intArrayOf(0, 100, 200, 400, 800, 1600, 3200)
 
     private val permissionLauncher = registerForActivityResult(
@@ -36,6 +40,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Tangkap log crash agar bisa dibaca jika terjadi error sistem
+        val prefs = getSharedPreferences("crash_log", Context.MODE_PRIVATE)
+        val previousCrash = prefs.getString("last_error", null)
+        if (previousCrash != null) {
+            prefs.edit().remove("last_error").apply()
+            AlertDialog.Builder(this)
+                .setTitle("Log Error Sebelumnya")
+                .setMessage(previousCrash)
+                .setPositiveButton("Salin Log") { _, _ ->
+                    val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("CrashLog", previousCrash))
+                }
+                .setNegativeButton("Tutup", null)
+                .show()
+        }
+
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            prefs.edit().putString("last_error", throwable.stackTraceToString().take(1500)).commit()
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -43,7 +69,11 @@ class MainActivity : AppCompatActivity() {
 
         gyroEngine = GyroStabilizerEngine(this)
         glRenderer = CameraGLRenderer(gyroEngine)
-        cameraController = Camera2ProController(this, glRenderer)
+        cameraController = Camera2ProController(this, glRenderer) { errorMsg ->
+            runOnUiThread {
+                Toast.makeText(this, errorMsg, Toast.LENGTH_LONG).show()
+            }
+        }
 
         setupControls()
 
@@ -59,18 +89,36 @@ class MainActivity : AppCompatActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun startCameraPipeline(holder: SurfaceHolder) {
+        if (isPreviewInitialized) return
+        isPreviewInitialized = true
+        glRenderer.initPreview(
+            holder.surface,
+            1920,
+            1080,
+            onError = { err ->
+                runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
+            },
+            onReady = { surfaceTexture ->
+                runOnUiThread { cameraController.openCamera(surfaceTexture) }
+            }
+        )
+    }
+
     private fun setupSurfaceCallback() {
-        binding.previewSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                glRenderer.initPreview(holder.surface, 1920, 1080) { surfaceTexture ->
-                    runOnUiThread {
-                        cameraController.openCamera(surfaceTexture)
-                    }
-                }
+        val holder = binding.previewSurfaceView.holder
+        if (holder.surface != null && holder.surface.isValid) {
+            startCameraPipeline(holder)
+        }
+        holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) {
+                startCameraPipeline(h)
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+            override fun surfaceDestroyed(h: SurfaceHolder) {
+                isPreviewInitialized = false
+            }
         })
     }
 
