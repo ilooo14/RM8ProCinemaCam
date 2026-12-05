@@ -15,6 +15,9 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     private val glThread = HandlerThread("CameraGLThread").apply { start() }
     private val glHandler = Handler(glThread.looper)
 
+    @Volatile
+    private var isReleased = false
+
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
@@ -86,14 +89,22 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
 
     fun initPreview(
         previewSurface: Surface,
-        width: Int,
-        height: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
         onError: (String) -> Unit,
         onReady: (SurfaceTexture) -> Unit
     ) {
+        if (isReleased) return
         glHandler.post {
             try {
-                initEGL()
+                if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+                    initEGL()
+                }
+                if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+                    previewEglSurface = EGL14.EGL_NO_SURFACE
+                }
+
                 val attribList = intArrayOf(EGL14.EGL_NONE)
                 previewEglSurface = EGL14.eglCreateWindowSurface(
                     eglDisplay, eglConfig, previewSurface, attribList, 0
@@ -103,10 +114,13 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
                 }
                 EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
 
-                setupGLObjects()
+                if (programId == 0) {
+                    setupGLObjects()
+                }
 
+                cameraSurfaceTexture?.release()
                 cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
-                    setDefaultBufferSize(width, height)
+                    setDefaultBufferSize(bufferWidth, bufferHeight)
                     setOnFrameAvailableListener({ renderFrame() }, glHandler)
                 }
                 onReady(cameraSurfaceTexture!!)
@@ -117,6 +131,7 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     }
 
     fun attachRecordingSurface(recordSurface: Surface) {
+        if (isReleased) return
         val latch = CountDownLatch(1)
         glHandler.post {
             try {
@@ -134,10 +149,11 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     }
 
     fun detachRecordingSurface() {
+        if (isReleased) return
         val latch = CountDownLatch(1)
         glHandler.post {
             try {
-                if (recordEglSurface != EGL14.EGL_NO_SURFACE) {
+                if (recordEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
                     EGL14.eglDestroySurface(eglDisplay, recordEglSurface)
                     recordEglSurface = EGL14.EGL_NO_SURFACE
@@ -151,9 +167,10 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     }
 
     private fun renderFrame() {
+        if (isReleased) return
         try {
             val st = cameraSurfaceTexture ?: return
-            if (previewEglSurface == EGL14.EGL_NO_SURFACE) return
+            if (previewEglSurface == EGL14.EGL_NO_SURFACE || eglDisplay == EGL14.EGL_NO_DISPLAY) return
 
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
             st.updateTexImage()
@@ -179,8 +196,9 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
         val height = IntArray(1)
         EGL14.eglQuerySurface(eglDisplay, surface, EGL14.EGL_WIDTH, width, 0)
         EGL14.eglQuerySurface(eglDisplay, surface, EGL14.EGL_HEIGHT, height, 0)
-        GLES20.glViewport(0, 0, width[0], height[0])
+        if (width[0] <= 0 || height[0] <= 0) return
 
+        GLES20.glViewport(0, 0, width[0], height[0])
         GLES20.glUseProgram(programId)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
@@ -210,16 +228,14 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
             throw RuntimeException("eglInitialize gagal")
         }
 
-        // Prioritas 1: RGB888 + EGL_RECORDABLE_ANDROID (kompatibel dengan SurfaceView Adreno)
         val primaryAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            0x3142, 1,
+            0x3142, 1, // EGL_RECORDABLE_ANDROID
             EGL14.EGL_NONE
         )
-        // Cadangan: Standar OpenGL ES 2.0 tanpa flag recordable
         val fallbackAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
@@ -262,6 +278,13 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
             GLES20.glLinkProgram(it)
         }
 
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(programId, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(programId)
+            throw RuntimeException("GL Program link gagal: $log")
+        }
+
         aPosLoc = GLES20.glGetAttribLocation(programId, "aPosition")
         aTexLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
         uStMatrixLoc = GLES20.glGetUniformLocation(programId, "uSTMatrix")
@@ -270,13 +293,21 @@ class CameraGLRenderer(private val gyroEngine: GyroStabilizerEngine) {
     }
 
     private fun compileShader(type: Int, code: String): Int {
-        return GLES20.glCreateShader(type).also {
-            GLES20.glShaderSource(it, code)
-            GLES20.glCompileShader(it)
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, code)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            throw RuntimeException("Shader compile gagal: $log")
         }
+        return shader
     }
 
     fun release() {
+        isReleased = true
         glHandler.post {
             try {
                 cameraSurfaceTexture?.release()
