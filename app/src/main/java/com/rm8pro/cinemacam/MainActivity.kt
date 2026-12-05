@@ -35,18 +35,30 @@ class MainActivity : AppCompatActivity() {
         if (perms.values.all { it }) {
             setupSurfaceCallback()
         } else {
-            Toast.makeText(this, "Izin Kamera dan Mikrofon diperlukan", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Izin Kamera dan Mikrofon wajib diaktifkan", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Tangkap log crash agar bisa dibaca jika terjadi error sistem
+        // WAJIB: super.onCreate dipanggil paling pertama sebelum dialog atau view apa pun
+        super.onCreate(savedInstanceState)
+
         val prefs = getSharedPreferences("crash_log", Context.MODE_PRIVATE)
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            prefs.edit().putString("last_error", throwable.stackTraceToString().take(1800)).commit()
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
         val previousCrash = prefs.getString("last_error", null)
         if (previousCrash != null) {
             prefs.edit().remove("last_error").apply()
             AlertDialog.Builder(this)
-                .setTitle("Log Error Sebelumnya")
+                .setTitle("Log Error Terdeteksi")
                 .setMessage(previousCrash)
                 .setPositiveButton("Salin Log") { _, _ ->
                     val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -56,24 +68,16 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            prefs.edit().putString("last_error", throwable.stackTraceToString().take(1500)).commit()
-            defaultHandler?.uncaughtException(thread, throwable)
-        }
-
-        super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
         gyroEngine = GyroStabilizerEngine(this)
         glRenderer = CameraGLRenderer(gyroEngine)
-        cameraController = Camera2ProController(this, glRenderer) { errorMsg ->
+        cameraController = Camera2ProController(this, glRenderer, gyroEngine) { errorMsg ->
             runOnUiThread {
                 Toast.makeText(this, errorMsg, Toast.LENGTH_LONG).show()
             }
         }
+
+        binding.tvSpecBadge.text =
+            "ID ${cameraController.backCameraId} (${cameraController.hardwareLevelLabel}) • ${cameraController.selectedVideoSize.height}p • 45Mbps"
 
         setupControls()
 
@@ -90,12 +94,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCameraPipeline(holder: SurfaceHolder) {
-        if (isPreviewInitialized) return
+        if (!hasPermissions() || isPreviewInitialized) return
         isPreviewInitialized = true
+        val size = cameraController.selectedVideoSize
         glRenderer.initPreview(
             holder.surface,
-            1920,
-            1080,
+            size.width,
+            size.height,
             onError = { err ->
                 runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
             },
@@ -106,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSurfaceCallback() {
+        if (!hasPermissions()) return
         val holder = binding.previewSurfaceView.holder
         if (holder.surface != null && holder.surface.isValid) {
             startCameraPipeline(holder)
@@ -190,7 +196,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnRecord.setOnClickListener {
             if (!cameraController.isRecording) {
                 gyroEngine.reset()
-                if (cameraController.startRecording(1920, 1080)) {
+                if (cameraController.startRecording()) {
                     binding.btnRecord.text = "BERHENTI & SIMPAN"
                     binding.btnRecord.setBackgroundColor(0xFF424242.toInt())
                 }
