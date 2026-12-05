@@ -18,20 +18,24 @@ class GyroStabilizerEngine(context: Context) : SensorEventListener {
     @Volatile
     var isEnabled: Boolean = true
 
-    // Margin crop 1.18x (memotong ~15% tepi untuk ruang gerak stabilizer)
+    // Margin crop 1.18x (~15% ruang kompensasi gerak)
     var cropZoom: Float = 1.18f
 
-    // Faktor redaman (0.94 = responsif panning, 0.98 = sangat stabil seperti tripod)
+    // Redaman halus agar getaran hilang namun panning tetap natural
     var smoothingDamping: Float = 0.965f
 
-    // Kalibrasi sudut pandang lensa utama Realme 8 Pro (26mm eq. pada rasio 16:9)
-    private val halfFovHorizontalRad = Math.toRadians(34.5) // ~69 deg total
-    private val halfFovVerticalRad = Math.toRadians(21.0)   // ~42 deg total
+    // Orientasi sensor fisik Realme 8 Pro (umumnya 90 derajat)
+    @Volatile
+    var sensorOrientationDeg: Int = 90
+
+    // Sudut pandang lensa utama 26mm Samsung HM2 pada rasio 16:9
+    private val halfFovHorizontalRad = Math.toRadians(34.5)
+    private val halfFovVerticalRad = Math.toRadians(21.0)
 
     private var lastTimestampNs: Long = 0L
-    private var angleX: Float = 0f
-    private var angleY: Float = 0f
-    private var angleZ: Float = 0f
+    private var angleX: Float = 0f // Pitch (radian)
+    private var angleY: Float = 0f // Yaw (radian)
+    private var angleZ: Float = 0f // Roll (radian)
 
     private var biasX = 0f
     private var biasY = 0f
@@ -93,6 +97,10 @@ class GyroStabilizerEngine(context: Context) : SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
+    /**
+     * Menghasilkan parameter geser dalam ruang koordinat sensor sebelum uSTMatrix:
+     * floatArrayOf(shiftU, shiftV, rollRad, scale)
+     */
     fun getTransformParams(): FloatArray {
         if (!isEnabled) {
             return floatArrayOf(0f, 0f, 0f, 1.0f)
@@ -100,11 +108,22 @@ class GyroStabilizerEngine(context: Context) : SensorEventListener {
 
         val maxShift = (1.0f - (1.0f / cropZoom)) * 0.5f
 
-        val rawShiftU = (tan(angleY.toDouble()) / tan(halfFovVerticalRad)).toFloat() * 0.5f
-        val rawShiftV = -(tan(angleX.toDouble()) / tan(halfFovHorizontalRad)).toFloat() * 0.5f
+        val pitchShift = (tan(angleX.toDouble()) / tan(halfFovHorizontalRad)).toFloat() * 0.5f
+        val yawShift = (tan(angleY.toDouble()) / tan(halfFovVerticalRad)).toFloat() * 0.5f
 
-        val clampedU = rawShiftU.coerceIn(-maxShift, maxShift)
-        val clampedV = rawShiftV.coerceIn(-maxShift, maxShift)
+        // Petakan sumbu sesuai orientasi fisik sensor (90/270 deg = landscape sensor di bodi portrait)
+        val rawU: Float
+        val rawV: Float
+        if (sensorOrientationDeg == 90 || sensorOrientationDeg == 270) {
+            rawU = -pitchShift
+            rawV = yawShift
+        } else {
+            rawU = yawShift
+            rawV = -pitchShift
+        }
+
+        val clampedU = rawU.coerceIn(-maxShift, maxShift)
+        val clampedV = rawV.coerceIn(-maxShift, maxShift)
         val clampedRoll = angleZ.coerceIn(-0.08f, 0.08f)
 
         return floatArrayOf(clampedU, clampedV, clampedRoll, cropZoom)
